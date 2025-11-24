@@ -3,7 +3,6 @@ import qrcode
 import os
 import cv2
 import numpy as np
-from pyzbar.pyzbar import decode
 from datetime import datetime
 import uuid
 from PIL import Image
@@ -11,6 +10,14 @@ import pandas as pd
 import numpy as np
 from io import BytesIO
 from supabase import create_client, Client
+
+# Tentar importar pyzbar, mas torná-lo opcional
+try:
+    from pyzbar.pyzbar import decode as pyzbar_decode
+    PYZBAR_AVAILABLE = True
+except (ImportError, FileNotFoundError):
+    PYZBAR_AVAILABLE = False
+    st.warning("⚠️ pyzbar não disponível. Usando apenas OpenCV para leitura de QR codes.")
 
 
 # Configurações do Supabase
@@ -35,7 +42,7 @@ CATEGORIAS = {
 st.set_page_config(page_title="Catálogo de Produtos", page_icon="📦")
 
 # Funções do Banco de Dados
-def insert_product(product_id, category, name, description, price, creation_date, image_url, qr_code_url):
+def insert_product(product_id, category, name, description, price, product_type, creation_date, image_url, qr_code_url):
     try:
         response = supabase.table('products').insert({
             "id": product_id,
@@ -43,6 +50,7 @@ def insert_product(product_id, category, name, description, price, creation_date
             "name": name,
             "description": description,
             "price": price,
+            "type": product_type,
             "creation_date": creation_date,
             "image_url": image_url,
             "qr_code_url": qr_code_url
@@ -67,6 +75,19 @@ def get_all_products():
     except Exception as e:
         st.error(f"Erro ao buscar produtos: {str(e)}")
         return []
+
+def update_product(product_id, name, product_type, description, price):
+    try:
+        response = supabase.table('products').update({
+            "name": name,
+            "type": product_type,
+            "description": description,
+            "price": price
+        }).eq("id", product_id).execute()
+        return response
+    except Exception as e:
+        st.error(f"Erro ao atualizar produto: {str(e)}")
+        return None
 
 # Funções de Upload
 def upload_image(image_file, product_id):
@@ -117,6 +138,7 @@ if page == "Gerar QR Code":
             index=0
         )
         name = st.text_input("Nome do Produto*", max_chars=50)
+        product_type = st.text_input("Tipo do Produto* (ex: cabo, monitor, teclado)", max_chars=30)
         description = st.text_area("Descrição do Produto", height=100)
         price = st.number_input(
             "Valor do Produto (R$)*",
@@ -128,7 +150,7 @@ if page == "Gerar QR Code":
         submitted = st.form_submit_button("Gerar QR Code")
 
         if submitted:
-            if not name or not image_file or not category or price is None:
+            if not name or not image_file or not category or price is None or not product_type:
                 st.error("Preencha todos os campos obrigatórios (*)")
                 st.session_state.generated = False
             else:
@@ -161,6 +183,7 @@ if page == "Gerar QR Code":
                                 name=name,
                                 description=description,
                                 price=float(price),
+                                product_type=product_type,
                                 creation_date=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                                 image_url=image_url,
                                 qr_code_url=qr_code_url
@@ -196,10 +219,13 @@ elif page == "Ler QR Code":
             if len(image.shape) == 3:
                 image = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
 
-            decoded_objects = decode(image)
-            if decoded_objects:
-                return decoded_objects[0].data.decode('utf-8')
+            # Tentar pyzbar primeiro, se disponível
+            if PYZBAR_AVAILABLE:
+                decoded_objects = pyzbar_decode(image)
+                if decoded_objects:
+                    return decoded_objects[0].data.decode('utf-8')
 
+            # Usar OpenCV como principal ou fallback
             detector = cv2.QRCodeDetector()
             data, _, _ = detector.detectAndDecode(image)
             return data if data else None
@@ -242,33 +268,36 @@ elif page == "Ler QR Code":
                     st.image(
                         product['image_url'],
                         caption="Foto do Produto",
-                        use_container_width=True
+                        width='stretch'
                     )
                     qr_img = qrcode.make(str(product_id))
                     st.image(
                         np.array(qr_img.convert("RGB")),
                         caption="QR Code do Produto",
-                        use_container_width=True
+                        width='stretch'
                     )
 
                 with col2:
                     st.markdown(f"""
-                        **Categoria:**  
+                        **Categoria:**
                         {product['category'].upper()}
 
-                        **Nome do Produto:**  
+                        **Tipo:**
+                        {(product.get('type') or 'Não especificado').upper()}
+
+                        **Nome do Produto:**
                         {product['name']}
 
-                        **Descrição:**  
+                        **Descrição:**
                         {product['description'] or 'Sem descrição'}
 
-                        **Valor:**  
+                        **Valor:**
                         R$ {product.get('price', 0):.2f}
 
-                        **Data de Cadastro:**  
+                        **Data de Cadastro:**
                         {datetime.fromisoformat(product['creation_date'].replace('Z', '+00:00')).strftime('%d/%m/%Y %H:%M')}
 
-                        **ID Único:**  
+                        **ID Único:**
                         `{product_id}`
                         """)
                     if st.button("📋 Copiar ID"):
@@ -286,15 +315,35 @@ elif page == "Ler QR Code":
 elif page == "Ver Produtos Cadastrados":
     st.title("📦 Produtos Cadastrados")
 
-    selected_category = st.selectbox(
-        "Filtrar por categoria:",
-        options=["Todas"] + list(CATEGORIAS.keys())
-    )
+    # Buscar todos os produtos
+    all_products = get_all_products()
 
-    products = get_all_products()
+    # Obter tipos únicos dos produtos
+    product_types = ["Todos"] + sorted(list(set([p.get('type', 'Sem tipo') for p in all_products if p.get('type')])))
+
+    # Filtros em colunas
+    col_filter1, col_filter2 = st.columns(2)
+
+    with col_filter1:
+        selected_category = st.selectbox(
+            "Filtrar por categoria:",
+            options=["Todas"] + list(CATEGORIAS.keys())
+        )
+
+    with col_filter2:
+        selected_type = st.selectbox(
+            "Filtrar por tipo:",
+            options=product_types
+        )
+
+    # Aplicar filtros
+    products = all_products
 
     if selected_category != "Todas":
         products = [p for p in products if p['category'] == selected_category]
+
+    if selected_type != "Todos":
+        products = [p for p in products if p.get('type') == selected_type]
 
     if not products:
         st.info("Nenhum produto cadastrado ainda.")
@@ -302,11 +351,12 @@ elif page == "Ver Produtos Cadastrados":
         st.subheader(f"Total de produtos: {len(products)}")
 
         with st.expander("Ver tabela completa"):
-            df = pd.DataFrame(products,
-                            columns=["id", "category", "name", "description", "price",
-                                    "creation_date", "image_url", "qr_code_url"])
-            st.dataframe(df[["category", "name", "description", "price", "creation_date"]],
-                       use_container_width=True)
+            df = pd.DataFrame(products)
+            # Selecionar apenas as colunas que queremos exibir
+            display_columns = ["category", "type", "name", "description", "price", "creation_date"]
+            # Filtrar apenas as colunas que existem no dataframe
+            available_columns = [col for col in display_columns if col in df.columns]
+            st.dataframe(df[available_columns], width='stretch')
 
         for product in products:
             with st.container():
@@ -314,13 +364,13 @@ elif page == "Ver Produtos Cadastrados":
 
                 with col1:
                     if product['image_url']:
-                        st.image(product['image_url'], use_container_width=True)
+                        st.image(product['image_url'], width='stretch')
                     else:
                         st.error("Imagem não encontrada")
 
                 with col2:
                     st.subheader(product['name'])
-                    st.caption(f"Categoria: {product['category'].upper()}")
+                    st.caption(f"Categoria: {product['category'].upper()} | Tipo: {(product.get('type') or 'Não especificado').upper()}")
                     st.write(product['description'] or "Sem descrição")
                     st.metric("Valor",
                             f"R$ {product.get('price', 0):.2f}" if product.get('price') else "Não informado",
@@ -343,6 +393,11 @@ elif page == "Ver Produtos Cadastrados":
                             )
                         except Exception as e:
                             st.error(f"Erro ao baixar QR Code: {str(e)}")
+
+                    # Botão de editar
+                    edit_key = f"edit_{product['id']}"
+                    if st.button("✏️ Editar", key=edit_key, type="primary"):
+                        st.session_state['product_to_edit'] = product['id']
 
                     delete_key = f"del_{product['id']}"
                     if st.button("🗑️ Excluir", key=delete_key, type="secondary"):
@@ -373,6 +428,49 @@ elif page == "Ver Produtos Cadastrados":
                         with col_cancel:
                             if st.button("❌ Cancelar", key=f"cancel_{product['id']}"):
                                 del st.session_state['product_to_delete']
+                                st.rerun()
+
+                # Formulário de edição
+                if 'product_to_edit' in st.session_state and st.session_state['product_to_edit'] == product['id']:
+                    with st.expander("✏️ Editar Produto", expanded=True):
+                        with st.form(key=f"edit_form_{product['id']}"):
+                            edit_name = st.text_input("Nome do Produto*", value=product['name'], max_chars=50)
+                            edit_type = st.text_input("Tipo do Produto*", value=product.get('type') or '', max_chars=30)
+                            edit_description = st.text_area("Descrição", value=product.get('description') or '', height=100)
+                            edit_price = st.number_input(
+                                "Valor (R$)*",
+                                min_value=0.0,
+                                value=float(product.get('price', 0)),
+                                format="%.2f",
+                                step=0.01
+                            )
+
+                            col_save, col_cancel_edit = st.columns(2)
+
+                            with col_save:
+                                save_button = st.form_submit_button("💾 Salvar", type="primary")
+
+                            with col_cancel_edit:
+                                cancel_button = st.form_submit_button("❌ Cancelar")
+
+                            if save_button:
+                                if not edit_name or not edit_type:
+                                    st.error("Nome e Tipo são obrigatórios!")
+                                else:
+                                    result = update_product(
+                                        product_id=product['id'],
+                                        name=edit_name,
+                                        product_type=edit_type,
+                                        description=edit_description,
+                                        price=float(edit_price)
+                                    )
+                                    if result:
+                                        st.success("✅ Produto atualizado com sucesso!")
+                                        del st.session_state['product_to_edit']
+                                        st.rerun()
+
+                            if cancel_button:
+                                del st.session_state['product_to_edit']
                                 st.rerun()
 
                 st.divider()
