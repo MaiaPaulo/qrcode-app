@@ -9,6 +9,7 @@ from PIL import Image
 import pandas as pd
 import numpy as np
 from io import BytesIO
+import requests
 from supabase import create_client, Client
 
 # Tentar importar pyzbar, mas torná-lo opcional
@@ -75,6 +76,26 @@ def get_all_products():
     except Exception as e:
         st.error(f"Erro ao buscar produtos: {str(e)}")
         return []
+
+def export_products_csv():
+    try:
+        products = get_all_products()
+        if not products:
+            st.warning("Nenhum produto encontrado para exportar.")
+            return None
+
+        df = pd.DataFrame(products)
+        columns = ["id", "category", "type", "name", "description", "price", "creation_date", "image_url", "qr_code_url"]
+        available = [c for c in columns if c in df.columns]
+        df = df[available]
+
+        output = BytesIO()
+        df.to_csv(output, index=False, encoding="utf-8-sig", sep=";")
+        output.seek(0)
+        return output.getvalue()
+    except Exception as e:
+        st.error(f"Erro ao exportar planilha: {str(e)}")
+        return None
 
 def update_product(product_id, name, product_type, description, price):
     try:
@@ -314,6 +335,21 @@ elif page == "Ler QR Code":
 
 elif page == "Ver Produtos Cadastrados":
     st.title("📦 Produtos Cadastrados")
+
+    if st.button("📊 Gerar Planilha (CSV)"):
+        with st.spinner("Gerando planilha..."):
+            csv_data = export_products_csv()
+            if csv_data:
+                st.session_state["csv_export"] = csv_data
+                st.session_state["csv_export_name"] = f"produtos_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+
+    if "csv_export" in st.session_state:
+        st.download_button(
+            label="⬇️ Baixar Planilha (.csv)",
+            data=st.session_state["csv_export"],
+            file_name=st.session_state["csv_export_name"],
+            mime="text/csv",
+        )
 
     # Buscar todos os produtos
     all_products = get_all_products()

@@ -3,6 +3,10 @@ qrcode[pil]
 opencv-python-headless
 numpy
 pyzbar
+pyzbar[windows]
+pyzbar[linux]
+pyzbar[macos]
 Pillow
 pandas
+openpyxl
 supabase
