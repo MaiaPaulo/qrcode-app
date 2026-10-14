@@ -10,6 +10,8 @@ import pandas as pd
 import numpy as np
 from io import BytesIO
 import requests
+import unicodedata
+from urllib.parse import quote
 from supabase import create_client, Client
 
 # Tentar importar pyzbar, mas torná-lo opcional
@@ -39,6 +41,9 @@ CATEGORIAS = {
     "nextmedia": 350001,
     "nexteducation": 400001
 }
+
+# Limite padrão de linhas por requisição do Supabase
+PAGE_SIZE = 1000
 
 st.set_page_config(page_title="Catálogo de Produtos", page_icon="📦")
 
@@ -70,27 +75,62 @@ def get_product(product_id):
         return None
 
 def get_all_products():
+    # O Supabase devolve no máximo 1000 linhas por requisição, então buscamos em páginas
+    # até não vir mais nada (sem isso os produtos mais antigos somem quando passar de 1000)
     try:
-        response = supabase.table('products').select("*").order("creation_date", desc=True).execute()
-        return response.data
+        products = []
+        start = 0
+        while True:
+            response = supabase.table('products') \
+                .select("*") \
+                .order("creation_date", desc=True) \
+                .order("id", desc=True) \
+                .range(start, start + PAGE_SIZE - 1) \
+                .execute()
+            if not response.data:
+                break
+            products.extend(response.data)
+            start += len(response.data)
+        return products
     except Exception as e:
         st.error(f"Erro ao buscar produtos: {str(e)}")
         return []
 
-def export_products_csv():
+def format_brl(value):
+    # Formata no padrão brasileiro: R$ 1.234,56
+    return f"R$ {float(value or 0):,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+def sum_prices(products):
+    return sum(float(p.get('price') or 0) for p in products)
+
+def slugify(text):
+    # Remove acentos e espaços para usar no nome do arquivo (ex: "federação" -> "federacao")
+    text = unicodedata.normalize("NFKD", str(text)).encode("ascii", "ignore").decode("ascii")
+    return "_".join(text.lower().split())
+
+def qr_code_download_url(product):
+    # URL pública do QR Code com ?download= para o navegador baixar o arquivo direto do Storage
+    url = product['qr_code_url'].rstrip('?')
+    separator = '&' if '?' in url else '?'
+    file_name = quote(f"qr_{product['name']}.png")
+    return f"{url}{separator}download={file_name}"
+
+def export_products_csv(products):
+    # Exporta somente os produtos recebidos (já com os filtros de categoria/tipo aplicados)
     try:
-        products = get_all_products()
         if not products:
-            st.warning("Nenhum produto encontrado para exportar.")
             return None
 
         df = pd.DataFrame(products)
         columns = ["id", "category", "type", "name", "description", "price", "creation_date", "image_url", "qr_code_url"]
         available = [c for c in columns if c in df.columns]
-        df = df[available]
+        df = df[available].sort_values("id")
+        if "price" in df.columns:
+            df["price"] = pd.to_numeric(df["price"], errors="coerce")
 
         output = BytesIO()
-        df.to_csv(output, index=False, encoding="utf-8-sig", sep=";")
+        # decimal="," para o Excel em português somar os valores corretamente
+        df.to_csv(output, index=False, encoding="utf-8-sig", sep=";", decimal=",")
         output.seek(0)
         return output.getvalue()
     except Exception as e:
@@ -336,21 +376,6 @@ elif page == "Ler QR Code":
 elif page == "Ver Produtos Cadastrados":
     st.title("📦 Produtos Cadastrados")
 
-    if st.button("📊 Gerar Planilha (CSV)"):
-        with st.spinner("Gerando planilha..."):
-            csv_data = export_products_csv()
-            if csv_data:
-                st.session_state["csv_export"] = csv_data
-                st.session_state["csv_export_name"] = f"produtos_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
-
-    if "csv_export" in st.session_state:
-        st.download_button(
-            label="⬇️ Baixar Planilha (.csv)",
-            data=st.session_state["csv_export"],
-            file_name=st.session_state["csv_export_name"],
-            mime="text/csv",
-        )
-
     # Buscar todos os produtos
     all_products = get_all_products()
 
@@ -382,9 +407,41 @@ elif page == "Ver Produtos Cadastrados":
         products = [p for p in products if p.get('type') == selected_type]
 
     if not products:
-        st.info("Nenhum produto cadastrado ainda.")
+        st.info("Nenhum produto encontrado para os filtros selecionados.")
     else:
-        st.subheader(f"Total de produtos: {len(products)}")
+        total_items = len(products)
+        total_value = sum_prices(products)
+
+        col_metric1, col_metric2 = st.columns(2)
+        col_metric1.metric("Quantidade de itens", total_items)
+        col_metric2.metric("Valor total", format_brl(total_value))
+
+        if selected_category == "Todas":
+            # Resumo por vertical: quantidade e valor de cada uma
+            categories = sorted({p['category'] for p in products}, key=lambda c: CATEGORIAS.get(c, float('inf')))
+            summary = []
+            for category in categories:
+                category_products = [p for p in products if p['category'] == category]
+                summary.append({
+                    "Vertical": category,
+                    "Itens": len(category_products),
+                    "Valor total": format_brl(sum_prices(category_products))
+                })
+            st.dataframe(pd.DataFrame(summary), hide_index=True, width='stretch')
+
+        # A planilha leva somente os produtos do filtro atual
+        csv_data = export_products_csv(products)
+        if csv_data:
+            file_filter = [selected_category if selected_category != "Todas" else "todas"]
+            if selected_type != "Todos":
+                file_filter.append(selected_type)
+            st.download_button(
+                label=f"⬇️ Baixar Planilha (.csv) - {total_items} itens",
+                data=csv_data,
+                file_name=f"inventario_{slugify('_'.join(file_filter))}_{datetime.now().strftime('%Y%m%d_%H%M')}.csv",
+                mime="text/csv",
+                on_click="ignore"
+            )
 
         with st.expander("Ver tabela completa"):
             df = pd.DataFrame(products)
@@ -394,7 +451,9 @@ elif page == "Ver Produtos Cadastrados":
             available_columns = [col for col in display_columns if col in df.columns]
             st.dataframe(df[available_columns], width='stretch')
 
-        for product in products:
+        for index, product in enumerate(products):
+            # Numeração decrescente: o primeiro da lista mostra o total (ex: Item 71 de 71)
+            item_number = total_items - index
             with st.container():
                 col1, col2, col3 = st.columns([1, 3, 1])
 
@@ -405,30 +464,20 @@ elif page == "Ver Produtos Cadastrados":
                         st.error("Imagem não encontrada")
 
                 with col2:
+                    st.markdown(f"**Item {item_number}** de {total_items}")
                     st.subheader(product['name'])
                     st.caption(f"Categoria: {product['category'].upper()} | Tipo: {(product.get('type') or 'Não especificado').upper()}")
                     st.write(product['description'] or "Sem descrição")
                     st.metric("Valor",
-                            f"R$ {product.get('price', 0):.2f}" if product.get('price') else "Não informado",
+                            format_brl(product.get('price')) if product.get('price') else "Não informado",
                             help="Valor em Reais")
                     st.caption(
                         f"Cadastrado em: {datetime.fromisoformat(product['creation_date'].replace('Z', '')).strftime('%d/%m/%Y %H:%M')}")
 
                 with col3:
                     if product.get('qr_code_url'):
-                        try:
-                            qr_file_path = f"{product['id']}_qrcode.png"
-                            qr_data = supabase.storage.from_(bucket_name).download(qr_file_path)
-
-                            st.download_button(
-                                label="⬇️ QR Code",
-                                data=qr_data,
-                                file_name=f"qr_{product['name']}.png",
-                                mime="image/png",
-                                key=f"qr_{product['id']}"
-                            )
-                        except Exception as e:
-                            st.error(f"Erro ao baixar QR Code: {str(e)}")
+                        # Link direto para a URL pública (evita baixar o QR de cada produto a cada recarga da página)
+                        st.link_button("⬇️ QR Code", qr_code_download_url(product))
 
                     # Botão de editar
                     edit_key = f"edit_{product['id']}"
@@ -510,3 +559,10 @@ elif page == "Ver Produtos Cadastrados":
                                 st.rerun()
 
                 st.divider()
+
+        # Resumo no final da lista: valor total distribuído na quantidade de itens exibidos
+        st.subheader("Resumo")
+        col_total1, col_total2 = st.columns(2)
+        col_total1.metric("Quantidade de itens", total_items)
+        col_total2.metric("Valor total", format_brl(total_value))
+        st.caption(f"{format_brl(total_value)} distribuídos em {total_items} itens")
